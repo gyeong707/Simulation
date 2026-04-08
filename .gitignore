@@ -1,5 +1,4 @@
 .env
-doctor_memory.json
 __pycache__/
 *.pyc
 venv/

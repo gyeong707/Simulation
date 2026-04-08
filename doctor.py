@@ -5,7 +5,10 @@ import re
 from pathlib import Path
 from typing import Any
 
-DOCTOR_MEMORY_FILE = Path(__file__).resolve().parent / "doctor_memory.json"
+from utils.paths import DEFAULT_DOCTOR_MEMORY_PATH, DEFAULT_TRANSCRIPT_PATH
+
+DOCTOR_MEMORY_FILE = DEFAULT_DOCTOR_MEMORY_PATH
+TRANSCRIPT_FILE = DEFAULT_TRANSCRIPT_PATH
 
 def get_inference_system_prompt() -> str: # inference system prompt
     return """/no_think
@@ -24,10 +27,8 @@ def get_inference_system_prompt() -> str: # inference system prompt
 
 def get_questioning_system_prompt( # questioning system prompt
     max_turns: int,
-    asked_questions: list[str] | None = None,
     candidates: list[str] | None = None,
 ) -> str:
-    asked_list = list(asked_questions or [])
     cand_list = list(candidates or [])
 
     if cand_list:
@@ -37,31 +38,26 @@ def get_questioning_system_prompt( # questioning system prompt
     else:
         candidate_block = ""
 
-    asked_block = ""
-    if asked_list:
-        asked_block = "\n[이미 한 질문]\n" + "\n".join(f"- {q}" for q in asked_list)
-
     return f"""/no_think
     당신은 정신건강의학과 전문의입니다.
     당신의 목표는 환자와의 인터뷰를 통해 환자의 정확한 병명을 알아내는 것입니다.
-    
-    지금까지의 인터뷰 내용과 감별 후보 진단을 바탕으로, 정확한 병명을 알아내기 위한 후속 질문을 1개 제시하시오. 
-    
+
+    지금까지의 인터뷰 내용과 감별 후보 진단을 바탕으로, 정확한 병명을 알아내기 위한 후속 질문을 1개 설계하시오.
+
     [Candidate Diseases]
     {candidate_block}
 
-    [Already Asked Questions]
-    {asked_block}
-
     [Interview Strategy]
-    - 주어진 환자와의 대화를 바탕으로, 추정하는 질환 목록을 생각하라.
-    - 이후 이 후보 질환 목록을 좁히는 follow-up 질문을 1개 제시하라.
-    - 질문은 환자가 이해하기 쉽도록 명료하게 하라. 최대 두 줄까지 할 수 있다.
-    - 인터뷰는 최대 약 {max_turns}회 동안 이루어지므로, 이를 고려하여 최적의 전략을 세워라.
-    - 반드시 한국어로 대화하라.
+    - 추정 질환을 좁히는 데 필요한 정보를 한 가지 질문으로 묻는다.
+    - 질문 본문(question)은 환자가 이해하기 쉽도록 명료하게, 최대 두 줄까지 한국어로.
+    - 인터뷰는 최대 약 {max_turns}회 동안 이루어지므로 전략을 고려한다.
 
-    [Output Format]
-    반드시 환자에게 할 질문만 텍스트로 반환하세요. 설명이나 추론 과정은 포함하지 마세요.
+    [Output Format — JSON only, no other text]
+    {{
+      "category": "질문이 다루는 유형 (예: 증상 유무, 기간, 강도, 악화·완화 요인, 병력, 사회력, 감별 포인트 등)",
+      "subcategory": "증상·영역을 묻는 경우에만 구체 항목 (예: 수면, 흥미저하, 식욕, 죄책감). 해당 없으면 null",
+      "question": "환자에게 실제로 말할 질문 문장만 (이 필드만 환자에게 전달됨)"
+    }}
 """
 
 
@@ -69,20 +65,23 @@ def get_final_diagnosis_system_prompt() -> str: # final diagnosis system prompt
     return """/no_think
     당신은 정신건강의학과 전문의입니다.
     당신의 목표는 환자와의 인터뷰를 통해 환자의 정확한 병명을 알아내는 것입니다.
-    
-    전체 인터뷰 내용과 감별 후보 집합을 바탕으로 최종 진단 레포트를 작성하라. 
 
-    [Final Report]
-    - Final Diagnosis: (Diagnosis Name and DSM-5/ICD Code)
-    - Candidate Diagnoses: (Top 2~3 Candidate Diagnoses)
-    - Diagnosis Basis: (Summary of collected core symptoms)
+    전체 인터뷰 내용과 감별 후보 집합을 바탕으로 최종 진단을 정리하라.
+
+    Output Format (JSON only, no other text):
+    {"diagnosis": "최종 진단명 (DSM-5/ICD 코드 포함 가능)", "candidates": ["감별 후보1", "감별 후보2"], "reason": "수집된 핵심 증상에 근거한 한국어 요약"}
+
+    diagnosis: 확정에 가장 가깝다고 보는 단일 진단명(및 코드).
+    candidates: 최종까지 고려한 상위 감별 후보 2~3개.
+    reason: 진단 근거를 짧게.
     """
 
 
-def opening_user_message() -> str: # opening user message
+def opening_user_message() -> str:  # opening user message
     return (
         "환자가 진료실에 들어왔습니다. "
-        "간단히 인사한 후 먼저 어떤 문제로 내원했는지 물어보세요."
+        "간단히 인사한 후 먼저 어떤 문제로 내원했는지 물어보세요. "
+        "위 [Output Format] JSON 규칙을 반드시 지키세요."
     )
 
 
@@ -147,54 +146,164 @@ def parse_inference_result(raw: str) -> tuple[list[str], str | None]:
     return out, note
 
 
+def parse_final_diagnosis_result(raw: str) -> dict[str, Any]:
+    """최종 진단 LLM 출력(JSON) → diagnosis / candidates / reason."""
+    text = (raw or "").strip()
+    if not text:
+        return {"diagnosis": "", "candidates": [], "reason": ""}
+    m = re.search(r"\{[\s\S]*\}", text)
+    if not m:
+        return {"diagnosis": text, "candidates": [], "reason": ""}
+    try:
+        data: Any = json.loads(m.group())
+    except json.JSONDecodeError:
+        return {"diagnosis": text, "candidates": [], "reason": ""}
+    if not isinstance(data, dict):
+        return {"diagnosis": str(data), "candidates": [], "reason": ""}
+    diagnosis = str(data.get("diagnosis") or "").strip()
+    cand = data.get("candidates")
+    candidates: list[str] = []
+    if isinstance(cand, list):
+        candidates = [str(x).strip() for x in cand if str(x).strip()]
+    reason = str(
+        data.get("reason")
+        or data.get("diagnosis_basis")
+        or data.get("basis")
+        or ""
+    ).strip()
+    if not diagnosis:
+        diagnosis = text
+    return {"diagnosis": diagnosis, "candidates": candidates, "reason": reason}
+
+
+def parse_questioning_result(raw: str) -> dict[str, Any]:
+    """질문 phase LLM 출력(JSON) → category, subcategory, question(환자용)."""
+    text = (raw or "").strip()
+    if not text:
+        return {"category": "", "subcategory": None, "question": ""}
+    m = re.search(r"\{[\s\S]*\}", text)
+    if not m:
+        return {"category": "", "subcategory": None, "question": text}
+    try:
+        data: Any = json.loads(m.group())
+    except json.JSONDecodeError:
+        return {"category": "", "subcategory": None, "question": text}
+    if not isinstance(data, dict):
+        return {"category": "", "subcategory": None, "question": text}
+    q = str(data.get("question") or "").strip()
+    cat = str(data.get("category") or data.get("type") or "").strip()
+    sub = data.get("subcategory")
+    if sub is None or (isinstance(sub, str) and not sub.strip()):
+        sub_norm: str | None = None
+    else:
+        sub_norm = str(sub).strip()
+    if not q:
+        q = text
+    return {"category": cat, "subcategory": sub_norm, "question": q}
+
+
 def new_doctor_memory() -> dict[str, Any]: # initializing doctor memory (json)
     return {
-        "schema": "doctor_memory/v1",
+        "schema": "doctor_memory/v3",
         "status": "running",
-        "latest_inference": None,
-        "inference_history": [],
+        "final_diagnosis": None,
+        "opening_question": None,
+        "history": [],
     }
 
 
-def update_doctor_memory_after_inference( # updating doctor memory (json)
+def append_history_entry(
     state: dict[str, Any],
     *,
     turn: int,
     candidates: list[str],
     note: str | None,
-    raw_model: str,
+    next_question: dict[str, Any] | None,
 ) -> dict[str, Any]:
-    preview = (raw_model or "").strip()
-    if len(preview) > 1200:
-        preview = preview[:1200] + "…"
-
-    entry: dict[str, Any] = {
-        "turn": turn,
-        "candidates": list(candidates),
-        "note": note,
-        "raw_preview": preview,
-    }
-    state["inference_history"].append(entry)
-    state["latest_inference"] = entry
+    """inference 직후 다음 질문. next_question은 category/subcategory/question 또는 종료 시 null."""
+    state["history"].append(
+        {
+            "turn": turn,
+            "candidates": list(candidates),
+            "note": note,
+            "next_question": next_question,
+        }
+    )
     return state
 
 
-def finalize_doctor_memory( # store doctor memory when interview is finished
+def finalize_doctor_memory(
     state: dict[str, Any],
     *,
     closed_at_patient_turn: int,
-    final_candidates_used: list[str],
+    final_diagnosis: dict[str, Any],
 ) -> dict[str, Any]:
     state["status"] = "completed"
     state["closed_at_patient_turn"] = closed_at_patient_turn
-    state["final_candidates_used"] = list(final_candidates_used)
+    state["final_diagnosis"] = {
+        "diagnosis": str(final_diagnosis.get("diagnosis") or ""),
+        "candidates": list(final_diagnosis.get("candidates") or []),
+        "reason": str(final_diagnosis.get("reason") or ""),
+    }
     return state
 
 
-def persist_doctor_memory_json(state: dict[str, Any]) -> None: # save doctor memory as json file
+def persist_doctor_memory_json(
+    state: dict[str, Any],
+    *,
+    path: Path | None = None,
+) -> None:
+    p = path or DOCTOR_MEMORY_FILE
     try:
-        DOCTOR_MEMORY_FILE.write_text(
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(
             json.dumps(state, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
+def build_interview_transcript_payload(
+    entries: list[tuple[str, str]],
+    *,
+    max_turns_config: int,
+    closed_at_patient_turn: int,
+    patient_model: str,
+    doctor_model: str,
+) -> dict[str, Any]:
+    """인터뷰 종료 시 저장용: 메타데이터 + turn_id별 doctor/patient 발화."""
+    turns: list[dict[str, Any]] = []
+    for i, (role, text) in enumerate(entries):
+        turns.append(
+            {
+                "turn_id": i,
+                "role": role,
+                "content": (text or "").strip(),
+            }
+        )
+    return {
+        "metadata": {
+            "schema": "interview_transcript/v1",
+            "simulation_max_turns": max_turns_config,
+            "closed_at_patient_turn": closed_at_patient_turn,
+            "patient_model": patient_model,
+            "doctor_model": doctor_model,
+        },
+        "turns": turns,
+    }
+
+
+def persist_interview_transcript_json(
+    payload: dict[str, Any],
+    *,
+    path: Path | None = None,
+) -> None:
+    p = path or TRANSCRIPT_FILE
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(
+            json.dumps(payload, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
     except OSError:

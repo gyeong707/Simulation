@@ -5,17 +5,20 @@ from flask import stream_with_context
 
 import doctor
 import patient
-from prompt_display import system_prompt_to_html
-
-from config import CONFIG
-from llm import chat as llm_chat
-from llm import get_display_model_name
-from llm import get_status
+from utils.config import CONFIG
+from utils.llm import chat as llm_chat
+from utils.llm import get_display_model_name
+from utils.llm import get_doctor_diagnosis_max_tokens
+from utils.llm import get_doctor_inference_max_tokens
+from utils.llm import get_doctor_model_name
+from utils.llm import get_patient_alignment_max_tokens
+from utils.llm import get_patient_model_name
+from utils.llm import get_status
+from utils.prompt_display import system_prompt_to_html
 
 app = Flask(__name__)
 
 MAX_TURNS = CONFIG["simulation"]["max_turns"]
-_GEN = CONFIG["generation"]
 _SERVER = CONFIG["server"]
 
 
@@ -40,7 +43,7 @@ def index(): # prompt 불러와서 html 화면에 출력
         patient_system_html=system_prompt_to_html(patient.SYSTEM_PROMPT),
         doctor_inference_html=system_prompt_to_html(doctor.get_inference_system_prompt()),
         doctor_questioning_html=system_prompt_to_html(
-            doctor.get_questioning_system_prompt(MAX_TURNS, [], [])
+            doctor.get_questioning_system_prompt(MAX_TURNS, [])
         ),
         doctor_final_html=system_prompt_to_html(doctor.get_final_diagnosis_system_prompt()),
         model_name=get_display_model_name(),
@@ -58,8 +61,9 @@ def simulate(): # prompts loading
     patient_system = patient.SYSTEM_PROMPT 
     inference_system = doctor.get_inference_system_prompt()
     final_system = doctor.get_final_diagnosis_system_prompt()
-    diag_tokens = int(_GEN["diagnosis_max_new_tokens"])
-    inf_tokens = int(_GEN.get("inference_max_new_tokens", 400))
+    diag_tokens = get_doctor_diagnosis_max_tokens()
+    inf_tokens = get_doctor_inference_max_tokens()
+    align_tokens = get_patient_alignment_max_tokens()
 
     @stream_with_context
     def _gen(): # run simulation
@@ -68,40 +72,84 @@ def simulate(): # prompts loading
         questioning_hist: list[dict] = [ # initializing questioning history
             {
                 "role": "system",
-                "content": doctor.get_questioning_system_prompt(MAX_TURNS, [], []), # max_turns, asked_questions, candidates
+                "content": doctor.get_questioning_system_prompt(MAX_TURNS, []),
             }
         ]
-        transcript: list[tuple[str, str]] = []
+        transcript: list[tuple[str, str]] = [] 
 
-        def emit(obj: dict) -> str:
+        def emit(obj: dict) -> str: 
             return f"data: {json.dumps(obj, ensure_ascii=False)}\n\n"
 
         yield emit({"event": "start"})
         yield emit({"event": "doctor_memory", "state": doctor_memory})
 
         try:
-            # ── Opening (questioning phase only) ──────────────────────────
             questioning_hist.append({"role": "user", "content": doctor.opening_user_message()})
             _log_llm_history("Doctor LLM (questioning)", "opening", questioning_hist)
-            doctor_msg = llm_chat(questioning_hist)
-            questioning_hist.append({"role": "assistant", "content": doctor_msg})
-            transcript.append(("doctor", doctor_msg))
+            doctor_raw = llm_chat(questioning_hist, role="doctor")
+            questioning_hist.append({"role": "assistant", "content": doctor_raw})
+            q_open = doctor.parse_questioning_result(doctor_raw)
+            question_text = q_open["question"]
+            doctor_memory["opening_question"] = {
+                "category": q_open["category"],
+                "subcategory": q_open["subcategory"],
+                "question": question_text,
+            }
+            doctor.persist_doctor_memory_json(doctor_memory)
+            yield emit({"event": "doctor_memory", "state": doctor_memory})
 
-            yield emit({"event": "turn", "turn": 0, "role": "doctor", "content": doctor_msg})
+            transcript.append(("doctor", question_text))
+
+            yield emit(
+                {
+                    "event": "turn",
+                    "turn": 0,
+                    "role": "doctor",
+                    "content": question_text,
+                    "category": q_open["category"],
+                    "subcategory": q_open["subcategory"],
+                    "raw": doctor_raw,
+                }
+            )
             yield emit(
                 {
                     "event": "question_log",
                     "turn": 0,
                     "phase": "questioning",
-                    "content": doctor_msg,
+                    "content": question_text,
+                    "category": q_open["category"],
+                    "subcategory": q_open["subcategory"],
+                    "raw": doctor_raw,
                 }
             )
 
-            patient_hist.append({"role": "user", "content": doctor_msg})
+            patient_hist.append({"role": "user", "content": question_text})
 
             for t in range(1, MAX_TURNS + 1):
-                _log_llm_history("Patient LLM", f"turn {t}", patient_hist)
-                patient_msg = llm_chat(patient_hist)
+                doctor_last = patient_hist[-1]["content"]
+                align_messages = patient.build_alignment_messages(doctor_last, t)
+                _log_llm_history("Patient LLM (alignment)", f"turn {t}", align_messages)
+                align_raw = llm_chat(
+                    align_messages,
+                    max_new_tokens=align_tokens,
+                    role="patient",
+                )
+                parsed = patient.parse_alignment_result(align_raw)
+                strategy_text = patient.format_alignment_for_response(parsed)
+                yield emit(
+                    {
+                        "event": "patient_alignment",
+                        "turn": t,
+                        "raw": align_raw,
+                        "parsed": parsed,
+                    }
+                )
+
+                resp_messages = patient.build_response_messages(
+                    patient_hist, strategy_text
+                )
+                _log_llm_history("Patient LLM (response)", f"turn {t}", resp_messages)
+                patient_msg = llm_chat(resp_messages, role="patient")
                 patient_hist.append({"role": "assistant", "content": patient_msg})
                 transcript.append(("patient", patient_msg))
 
@@ -115,17 +163,8 @@ def simulate(): # prompts loading
                     {"role": "user", "content": doctor.inference_user_payload(tr_text)},
                 ]
                 _log_llm_history("Doctor LLM (inference)", f"turn {t}", inf_messages)
-                inf_raw = llm_chat(inf_messages, max_new_tokens=inf_tokens)
+                inf_raw = llm_chat(inf_messages, max_new_tokens=inf_tokens, role="doctor")
                 candidates, inf_note = doctor.parse_inference_result(inf_raw)
-                doctor.update_doctor_memory_after_inference(
-                    doctor_memory,
-                    turn=t,
-                    candidates=candidates,
-                    note=inf_note,
-                    raw_model=inf_raw,
-                )
-                doctor.persist_doctor_memory_json(doctor_memory)
-                yield emit({"event": "doctor_memory", "state": doctor_memory})
 
                 yield emit(
                     {
@@ -138,6 +177,13 @@ def simulate(): # prompts loading
                 )
 
                 if doctor.should_finish_interview(candidates, t, MAX_TURNS):
+                    doctor.append_history_entry(
+                        doctor_memory,
+                        turn=t,
+                        candidates=candidates,
+                        note=inf_note,
+                        next_question=None,
+                    )
                     fin_messages = [
                         {"role": "system", "content": final_system},
                         {
@@ -148,30 +194,38 @@ def simulate(): # prompts loading
                         },
                     ]
                     _log_llm_history("Doctor LLM (final)", f"turn {t}", fin_messages)
-                    diagnosis = llm_chat(fin_messages, max_new_tokens=diag_tokens)
+                    diagnosis_raw = llm_chat(fin_messages, max_new_tokens=diag_tokens, role="doctor")
                     yield emit(
                         {
                             "event": "diagnosis",
                             "turn": t,
                             "role": "doctor",
-                            "content": diagnosis,
+                            "content": diagnosis_raw,
                         }
                     )
+                    fd = doctor.parse_final_diagnosis_result(diagnosis_raw)
                     doctor.finalize_doctor_memory(
                         doctor_memory,
                         closed_at_patient_turn=t,
-                        final_candidates_used=candidates,
+                        final_diagnosis=fd,
                     )
                     doctor.persist_doctor_memory_json(doctor_memory)
                     yield emit({"event": "doctor_memory", "state": doctor_memory})
+                    tx_payload = doctor.build_interview_transcript_payload(
+                        transcript,
+                        max_turns_config=MAX_TURNS,
+                        closed_at_patient_turn=t,
+                        patient_model=get_patient_model_name(),
+                        doctor_model=get_doctor_model_name(),
+                    )
+                    doctor.persist_interview_transcript_json(tx_payload)
                     break
 
                 # ── Questioning phase (follow-up) ────────────────────────
-                asked_questions = [q for role, q in transcript if role == "doctor"]
                 questioning_hist[0] = {
                     "role": "system",
                     "content": doctor.get_questioning_system_prompt(
-                        MAX_TURNS, asked_questions, candidates
+                        MAX_TURNS, candidates
                     ),
                 }
                 questioning_hist.append(
@@ -187,21 +241,51 @@ def simulate(): # prompts loading
                     f"follow-up after turn {t}",
                     questioning_hist,
                 )
-                doctor_msg = llm_chat(questioning_hist)
-                questioning_hist.append({"role": "assistant", "content": doctor_msg})
-                transcript.append(("doctor", doctor_msg))
+                doctor_raw = llm_chat(questioning_hist, role="doctor")
+                questioning_hist.append({"role": "assistant", "content": doctor_raw})
+                q_follow = doctor.parse_questioning_result(doctor_raw)
+                question_text = q_follow["question"]
 
-                yield emit({"event": "turn", "turn": t, "role": "doctor", "content": doctor_msg})
+                doctor.append_history_entry(
+                    doctor_memory,
+                    turn=t,
+                    candidates=candidates,
+                    note=inf_note,
+                    next_question={
+                        "category": q_follow["category"],
+                        "subcategory": q_follow["subcategory"],
+                        "question": question_text,
+                    },
+                )
+                doctor.persist_doctor_memory_json(doctor_memory)
+                yield emit({"event": "doctor_memory", "state": doctor_memory})
+
+                transcript.append(("doctor", question_text))
+
+                yield emit(
+                    {
+                        "event": "turn",
+                        "turn": t,
+                        "role": "doctor",
+                        "content": question_text,
+                        "category": q_follow["category"],
+                        "subcategory": q_follow["subcategory"],
+                        "raw": doctor_raw,
+                    }
+                )
                 yield emit(
                     {
                         "event": "question_log",
                         "turn": t,
                         "phase": "questioning",
-                        "content": doctor_msg,
+                        "content": question_text,
+                        "category": q_follow["category"],
+                        "subcategory": q_follow["subcategory"],
+                        "raw": doctor_raw,
                     }
                 )
 
-                patient_hist.append({"role": "user", "content": doctor_msg})
+                patient_hist.append({"role": "user", "content": question_text})
 
         except Exception as e:
             doctor_memory["status"] = "error"

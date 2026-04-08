@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
+from typing import Any
 
-_PROFILE_PATH = Path(__file__).resolve().parent / "symptom_profile.json"
+from utils.paths import DEFAULT_SYMPTOM_PROFILE_PATH
+
+_PROFILE_PATH = DEFAULT_SYMPTOM_PROFILE_PATH
 
 
 def _load_profile() -> dict: # load symptom profile 
@@ -167,6 +171,149 @@ def _chief_complaints_for_prompt(data: dict) -> str:
     return "프로필에 기재된 주호소"
 
 
+# ── 1) Profile alignment: 의사 질문 ↔ 증상 프로필 매핑 (직전 발화만 입력) ───────────────
+
+ALIGNMENT_PROMPT = """/no_think
+당신은 [증상 프로필]과 의사 질문을 연결하는 보조 분석가입니다.
+의사의 **마지막 질문**이 프로필의 어느 부분(주호소·동반 증상·사회력 등)과 연결되는지 판단하세요.
+
+[증상 프로필]
+{symptom_profile}
+
+규칙:
+- 프로필에 근거해 환자가 구체적으로 답할 수 있으면 matched=true, matched_sections에 관련되는 섹션·항목 이름을 나열하고,
+  answer_strategy에 **한국어로** 환자 역할로 어떤 톤·내용으로 답할지 짧은 지침을 적으세요.
+- 프로필에 없거나 추론만 가능하면 matched=false이고, answer_strategy에
+  「모르겠다」「생각해 본 적 없다」 등으로 짧게 답하라고 지시하세요.
+- patient_turn_index가 1이면(환자 첫 답변) 행동상 **주호소에만** 맞춰 전략을 세우세요(다른 증상은 발설 금지).
+
+[출력 형식(JSON만, 다른 설명 텍스트 없음)]
+{"matched": true|false, "matched_sections": ["..."], "answer_strategy": "..."}
+"""
+
+
+def build_alignment_system_prompt() -> str:
+    data = _load_profile()
+    block = format_symptom_profile(data)
+    return ALIGNMENT_PROMPT.replace("{symptom_profile}", block)
+
+
+def build_alignment_messages(
+    doctor_last_message: str,
+    patient_turn_index: int,
+) -> list[dict[str, str]]:
+    """Profile alignment 전용: system(프로필) + user(직전 의사 발화만)."""
+    return [
+        {"role": "system", "content": build_alignment_system_prompt()},
+        {
+            "role": "user",
+            "content": (
+                f"patient_turn_index: {patient_turn_index}\n"
+                f"(1이면 환자의 첫 답변 턴입니다. 주호소에만 맞춘 전략을 세우세요.)\n\n"
+                f"의사 질문:\n{doctor_last_message.strip()}"
+            ),
+        },
+    ]
+
+
+def parse_alignment_result(raw: str) -> dict[str, Any]:
+    """alignment LLM 출력(JSON) 파싱. 실패 시 answer_strategy에 원문·기본 지침을 둠."""
+    text = (raw or "").strip()
+    if not text:
+        return {
+            "matched": False,
+            "matched_sections": [],
+            "answer_strategy": "프로필에 없는 것으로 간주하고 짧게 모르겠다고 답하라.",
+        }
+    m = re.search(r"\{[\s\S]*\}", text)
+    if not m:
+        return {
+            "matched": False,
+            "matched_sections": [],
+            "answer_strategy": text,
+        }
+    try:
+        data: Any = json.loads(m.group())
+    except json.JSONDecodeError:
+        return {
+            "matched": False,
+            "matched_sections": [],
+            "answer_strategy": text,
+        }
+    if not isinstance(data, dict):
+        return {
+            "matched": False,
+            "matched_sections": [],
+            "answer_strategy": str(data),
+        }
+    matched = bool(data.get("matched", False))
+    sections = data.get("matched_sections")
+    if not isinstance(sections, list):
+        sections = []
+    sections = [str(x).strip() for x in sections if str(x).strip()]
+    strat = data.get("answer_strategy")
+    if not isinstance(strat, str) or not strat.strip():
+        strat = "짧게 답하라." if matched else "모르겠다고 답하라."
+    return {
+        "matched": matched,
+        "matched_sections": sections,
+        "answer_strategy": strat.strip(),
+    }
+
+
+def format_alignment_for_response(parsed: dict[str, Any]) -> str:
+    """response generation system에 넣을 정렬 결과 텍스트."""
+    if parsed.get("matched"):
+        parts = ["(프로필과 매칭됨)"]
+        if parsed.get("matched_sections"):
+            parts.append("관련 섹션: " + ", ".join(parsed["matched_sections"]))
+        parts.append("답변 전략: " + str(parsed.get("answer_strategy", "")))
+        return "\n".join(parts)
+    return "(프로필에 해당 없음 또는 비추론)\n답변 전략: " + str(
+        parsed.get("answer_strategy", "짧게 모르겠다고 답하라.")
+    )
+
+
+# ── 2) Response generation: 전체 대화 + 정렬 전략으로 자연어 응답 ─────────────────────
+
+def format_full_dialogue_for_response(patient_hist: list[dict[str, Any]]) -> str:
+    """patient_hist에서 system 제외, Doctor/Patient 라벨로 전체 대화 텍스트."""
+    lines: list[str] = []
+    for msg in patient_hist:
+        role = msg.get("role")
+        if role == "system":
+            continue
+        c = (msg.get("content") or "").strip()
+        if role == "user":
+            lines.append(f"Doctor: {c}")
+        elif role == "assistant":
+            lines.append(f"Patient: {c}")
+    return "\n\n".join(lines)
+
+
+def build_response_messages(
+    patient_hist: list[dict[str, Any]],
+    alignment_strategy_text: str,
+) -> list[dict[str, str]]:
+    """
+    Response generation: system(기존 환자 지침 + 정렬 결과) + user(전체 대화).
+    patient_hist는 현재 턴에서 의사 user까지 포함·환자 assistant는 아직 없음.
+    """
+    dialogue = format_full_dialogue_for_response(patient_hist)
+    system = (
+        SYSTEM_PROMPT
+        + "\n\n[이번 턴: 프로필 정렬 결과 — 반드시 따를 것]\n"
+        + alignment_strategy_text
+    )
+    user = (
+        "아래는 지금까지의 진료 대화 전체입니다. "
+        "마지막 Doctor 발화에 대해 Patient로서 자연스럽게 한국어로만 답하세요.\n"
+        "질문에만 답하고, 2~3문장 이내로 하세요.\n\n"
+        f"[대화]\n{dialogue}"
+    )
+    return [{"role": "system", "content": system}, {"role": "user", "content": user}]
+
+
 # 아래 PROMPT만 편집하면 된다. {symptom_profile} 자리에 symptom_profile.json 내용이 들어간다.
 PROMPT = """/no_think
     당신은 {most_likely_diagnosis}를 경험하는 환자입니다. 
@@ -202,6 +349,16 @@ def build_system_prompt() -> str:
         .replace("{most_likely_diagnosis}", diagnosis)
         .replace("{chief_complaints}", cc_text)
     )
+
+
+def set_symptom_profile_path(path: Path | str) -> None:
+    """CLI 등에서 사용: 증상 프로필 JSON 경로를 바꾸고 SYSTEM_PROMPT를 다시 빌드한다."""
+    global _PROFILE_PATH, SYSTEM_PROMPT
+    resolved = Path(path).resolve()
+    if not resolved.is_file():
+        raise FileNotFoundError(f"symptom profile not found: {resolved}")
+    _PROFILE_PATH = resolved
+    SYSTEM_PROMPT = build_system_prompt()
 
 
 SYSTEM_PROMPT = build_system_prompt()

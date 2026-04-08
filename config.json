@@ -1,7 +1,13 @@
 {
   "llm": {
-    "provider": "openai", 
-    "model": "gpt-4o-mini",
+    "patient": {
+      "provider": "openai",
+      "model": "gpt-4o-mini"
+    },
+    "doctor": {
+      "provider": "openai",
+      "model": "gpt-4o-mini"
+    },
     "openai": {
       "use_max_completion_tokens": "auto",
       "timeout_seconds": 600,
@@ -12,12 +18,21 @@
     "max_turns": 10
   },
   "generation": {
-    "default_max_new_tokens": 300,
-    "inference_max_new_tokens": 400,
-    "diagnosis_max_new_tokens": 600,
-    "temperature": 0.7,
-    "top_p": 0.9,
-    "do_sample": true
+    "patient": {
+      "default_max_new_tokens": 300,
+      "alignment_max_new_tokens": 500,
+      "temperature": 0.7,
+      "top_p": 0.9,
+      "do_sample": true
+    },
+    "doctor": {
+      "default_max_new_tokens": 300,
+      "inference_max_new_tokens": 400,
+      "diagnosis_max_new_tokens": 600,
+      "temperature": 0.7,
+      "top_p": 0.9,
+      "do_sample": true
+    }
   },
   "server": {
     "host": "0.0.0.0",
